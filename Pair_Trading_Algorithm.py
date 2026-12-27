@@ -24,164 +24,252 @@ Z_ENTRY = 2.0
 Z_EXIT = 0.5
 ROLL_WINDOW = 60   # rolling window (trading days) for z-score
 
+
 # ── 1. Fetch Data ─────────────────────────────────────────────────────────────
-print("Fetching data from Yahoo Finance...")
-raw = yf.download([TICKER1, TICKER2], start=START, end=END, auto_adjust=True, progress=False)
+def fetch_prices(ticker1, ticker2, start, end):
+    """Download adjusted close prices for both tickers, aligned on common dates."""
+    raw = yf.download([ticker1, ticker2], start=start, end=end, auto_adjust=True, progress=False)
 
-if isinstance(raw.columns, pd.MultiIndex):
-    prices = raw["Close"]
-else:
-    prices = raw[["Close"]].rename(columns={"Close": TICKER1})
+    if isinstance(raw.columns, pd.MultiIndex):
+        prices = raw["Close"]
+    else:
+        prices = raw[["Close"]].rename(columns={"Close": ticker1})
 
-prices = prices[[TICKER1, TICKER2]].dropna()
-print(f"Data loaded: {len(prices)} trading days ({prices.index[0].date()} → {prices.index[-1].date()})\n")
+    return prices[[ticker1, ticker2]].dropna()
 
-p1, p2 = prices[TICKER1], prices[TICKER2]
 
-# ── 2. Correlation ────────────────────────────────────────────────────────────
-correlation = p1.corr(p2)
+# ── 2–3. Hedge Ratio & Spread ─────────────────────────────────────────────────
+def hedge_ratio_ols(p1, p2):
+    """Regress p1 on p2 (with intercept). Returns (hedge_ratio, intercept)."""
+    model = OLS(np.asarray(p1), add_constant(np.asarray(p2))).fit()
+    return model.params[1], model.params[0]
 
-# ── 3. OLS Hedge Ratio ────────────────────────────────────────────────────────
-X = add_constant(p2.values)
-model = OLS(p1.values, X).fit()
-hedge_ratio = model.params[1]
-intercept   = model.params[0]
 
-# ── 4. Spread ─────────────────────────────────────────────────────────────────
-spread = p1 - hedge_ratio * p2 - intercept
+def compute_spread(p1, p2, hedge_ratio, intercept):
+    return p1 - hedge_ratio * p2 - intercept
 
-# ── 5. ADF Test on Spread (stationarity) ─────────────────────────────────────
-adf_stat, adf_pval, _, _, adf_crit, _ = adfuller(spread, autolag="AIC")
 
-# ── 6. Cointegration Test ─────────────────────────────────────────────────────
-coint_stat, coint_pval, coint_crit = coint(p1, p2)
+# ── 4. Half-Life of Mean Reversion ───────────────────────────────────────────
+def half_life(spread):
+    """Half-life (in days) from an AR(1) fit of Δspread on lagged spread.
 
-# ── 7. Half-Life of Mean Reversion ───────────────────────────────────────────
-spread_lag  = spread.shift(1).dropna()
-spread_diff = spread.diff().dropna()
-ols_hl      = OLS(spread_diff.values, add_constant(spread_lag.values)).fit()
-lam         = ols_hl.params[1]
-half_life   = -np.log(2) / lam if lam < 0 else np.nan
+    Returns NaN if the spread shows no mean reversion (λ >= 0).
+    """
+    spread_lag  = spread.shift(1).dropna()
+    spread_diff = spread.diff().dropna()
+    ols_hl      = OLS(spread_diff.values, add_constant(spread_lag.values)).fit()
+    lam         = ols_hl.params[1]
+    return -np.log(2) / lam if lam < 0 else np.nan
 
-# ── 8. Rolling Z-Score ────────────────────────────────────────────────────────
-roll_mean = spread.rolling(ROLL_WINDOW).mean()
-roll_std  = spread.rolling(ROLL_WINDOW).std()
-zscore    = (spread - roll_mean) / roll_std
 
-# ── 9. Signal Generation ──────────────────────────────────────────────────────
-signals  = pd.Series(0, index=zscore.index)
-position = 0
-for i, z in enumerate(zscore):
-    if np.isnan(z):
-        signals.iloc[i] = 0
-        continue
-    if position == 0:
-        if z >  Z_ENTRY: position = -1
-        elif z < -Z_ENTRY: position =  1
-    elif position ==  1 and z > -Z_EXIT: position = 0
-    elif position == -1 and z <  Z_EXIT: position = 0
-    signals.iloc[i] = position
+# ── 5. Rolling Z-Score ────────────────────────────────────────────────────────
+def rolling_zscore(spread, window):
+    roll_mean = spread.rolling(window).mean()
+    roll_std  = spread.rolling(window).std()
+    return (spread - roll_mean) / roll_std
 
-# ── 10. Simple PnL Backtest ───────────────────────────────────────────────────
-spread_ret  = spread.diff()
-strat_ret   = signals.shift(1) * spread_ret
-cum_pnl     = strat_ret.cumsum()
-total_trades = (signals.diff().abs() > 0).sum()
-sharpe = (strat_ret.mean() / strat_ret.std()) * np.sqrt(252) if strat_ret.std() != 0 else 0
 
-# ── 11. Verdict ───────────────────────────────────────────────────────────────
-CORR_OK   = correlation > 0.6
-COINT_OK  = coint_pval  < 0.05
-ADF_OK    = adf_pval    < 0.05
-HL_OK     = not np.isnan(half_life) and 5 <= half_life <= 126
-SHARPE_OK = sharpe > 0.5
+# ── 6. Signal Generation ──────────────────────────────────────────────────────
+def generate_signals(zscore, z_entry, z_exit):
+    """Position in the spread: +1 long, -1 short, 0 flat.
 
-score   = sum([CORR_OK, COINT_OK, ADF_OK, HL_OK, SHARPE_OK])
-verdict = (
-    "✅ STRONG PAIR — suitable for pairs trading"  if score >= 4 else
-    "⚠️  MODERATE PAIR — use with caution"          if score == 3 else
-    "❌ WEAK PAIR — not recommended for pairs trading"
-)
+    Enter when |z| > z_entry; exit when z reverts inside ±z_exit.
+    """
+    signals  = pd.Series(0, index=zscore.index)
+    position = 0
+    for i, z in enumerate(zscore):
+        if np.isnan(z):
+            signals.iloc[i] = 0
+            continue
+        if position == 0:
+            if z >  z_entry: position = -1
+            elif z < -z_entry: position =  1
+        elif position ==  1 and z > -z_exit: position = 0
+        elif position == -1 and z <  z_exit: position = 0
+        signals.iloc[i] = position
+    return signals
 
-# ── 12. Print Report ──────────────────────────────────────────────────────────
-SEP = "=" * 58
-print(SEP)
-print(f"  PAIRS TRADING ANALYSIS: {TICKER1} vs {TICKER2}")
-print(SEP)
 
+# ── 7. Simple PnL Backtest ────────────────────────────────────────────────────
+def backtest(spread, signals):
+    """Trade yesterday's signal against today's spread change."""
+    spread_ret   = spread.diff()
+    strat_ret    = signals.shift(1) * spread_ret
+    cum_pnl      = strat_ret.cumsum()
+    total_trades = (signals.diff().abs() > 0).sum()
+    sharpe = (strat_ret.mean() / strat_ret.std()) * np.sqrt(252) if strat_ret.std() != 0 else 0
+    return {
+        "strat_ret": strat_ret,
+        "cum_pnl": cum_pnl,
+        "total_trades": total_trades,
+        "sharpe": sharpe,
+    }
+
+
+# ── Full Analysis ─────────────────────────────────────────────────────────────
+def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window):
+    """Run every statistical test and the backtest; return results as a dict."""
+    p1, p2 = prices[ticker1], prices[ticker2]
+
+    correlation = p1.corr(p2)
+    hedge_ratio, intercept = hedge_ratio_ols(p1, p2)
+    spread = compute_spread(p1, p2, hedge_ratio, intercept)
+
+    # ADF test on spread (stationarity)
+    adf_stat, adf_pval, _, _, adf_crit, _ = adfuller(spread, autolag="AIC")
+
+    # Cointegration test (Engle-Granger)
+    coint_stat, coint_pval, coint_crit = coint(p1, p2)
+
+    hl      = half_life(spread)
+    zscore  = rolling_zscore(spread, roll_window)
+    signals = generate_signals(zscore, z_entry, z_exit)
+    bt      = backtest(spread, signals)
+
+    return {
+        "ticker1": ticker1, "ticker2": ticker2,
+        "p1": p1, "p2": p2,
+        "correlation": correlation,
+        "hedge_ratio": hedge_ratio, "intercept": intercept,
+        "spread": spread,
+        "adf_pval": adf_pval,
+        "coint_pval": coint_pval,
+        "half_life": hl,
+        "zscore": zscore,
+        "signals": signals,
+        "z_entry": z_entry, "z_exit": z_exit, "roll_window": roll_window,
+        **bt,
+    }
+
+
+# ── Verdict ───────────────────────────────────────────────────────────────────
+def score_pair(r):
+    """Check each metric against its threshold. Returns (checks, score, verdict)."""
+    checks = {
+        "corr":   r["correlation"] > 0.6,
+        "coint":  r["coint_pval"]  < 0.05,
+        "adf":    r["adf_pval"]    < 0.05,
+        "hl":     not np.isnan(r["half_life"]) and 5 <= r["half_life"] <= 126,
+        "sharpe": r["sharpe"] > 0.5,
+    }
+    score = sum(checks.values())
+    verdict = (
+        "✅ STRONG PAIR — suitable for pairs trading"  if score >= 4 else
+        "⚠️  MODERATE PAIR — use with caution"          if score == 3 else
+        "❌ WEAK PAIR — not recommended for pairs trading"
+    )
+    return checks, score, verdict
+
+
+# ── Report ────────────────────────────────────────────────────────────────────
 def chk(ok): return "✅ PASS" if ok else "❌ FAIL"
 
-print(f"\n{'METRIC':<35} {'VALUE':>10}   {'STATUS'}")
-print("-" * 58)
-print(f"{'Pearson Correlation':<35} {correlation:>10.4f}   {chk(CORR_OK)}  (threshold > 0.60)")
-print(f"{'Cointegration p-value':<35} {coint_pval:>10.4f}   {chk(COINT_OK)}  (threshold < 0.05)")
-print(f"{'ADF p-value (spread)':<35} {adf_pval:>10.4f}   {chk(ADF_OK)}  (threshold < 0.05)")
-hl_str = f"{half_life:.1f} days" if not np.isnan(half_life) else "N/A"
-print(f"{'Half-Life of Mean Reversion':<35} {hl_str:>10}   {chk(HL_OK)}  (5–126 days ideal)")
-print(f"{'Annualised Sharpe (backtest)':<35} {sharpe:>10.4f}   {chk(SHARPE_OK)}  (threshold > 0.50)")
-print(f"{'OLS Hedge Ratio':<35} {hedge_ratio:>10.4f}")
-print(f"{'Total Signals Generated':<35} {total_trades:>10}")
-print(f"{'Score':<35} {score}/5")
-print("-" * 58)
-print(f"\n  VERDICT: {verdict}")
-print(f"\n{SEP}\n")
 
-# ── 13. Plots ─────────────────────────────────────────────────────────────────
-fig = plt.figure(figsize=(16, 14))
-fig.suptitle(f"Pairs Trading Analysis: {TICKER1} vs {TICKER2}", fontsize=15, fontweight="bold")
-gs_layout = gridspec.GridSpec(4, 1, figure=fig, hspace=0.45)
+def print_report(r):
+    checks, score, verdict = score_pair(r)
 
-# — Price history
-ax1 = fig.add_subplot(gs_layout[0])
-ax1b = ax1.twinx()
-ax1.plot(p1.index, p1, color="steelblue",  label=TICKER1)
-ax1b.plot(p2.index, p2, color="darkorange", label=TICKER2, alpha=0.8)
-ax1.set_ylabel(TICKER1, color="steelblue")
-ax1b.set_ylabel(TICKER2, color="darkorange")
-ax1.set_title("Normalised Price History")
-lines1, labels1 = ax1.get_legend_handles_labels()
-lines2, labels2 = ax1b.get_legend_handles_labels()
-ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left")
+    SEP = "=" * 58
+    print(SEP)
+    print(f"  PAIRS TRADING ANALYSIS: {r['ticker1']} vs {r['ticker2']}")
+    print(SEP)
 
-# — Spread
-ax2 = fig.add_subplot(gs_layout[1])
-ax2.plot(spread.index, spread, color="purple", linewidth=0.8)
-ax2.axhline(spread.mean(), color="black", linestyle="--", linewidth=0.8, label="Mean")
-ax2.fill_between(spread.index, spread.mean() - spread.std(),
-                 spread.mean() + spread.std(), alpha=0.15, color="purple")
-ax2.set_title(f"Spread  ({TICKER1} − {hedge_ratio:.3f}×{TICKER2} − {intercept:.2f})")
-ax2.legend()
+    print(f"\n{'METRIC':<35} {'VALUE':>10}   {'STATUS'}")
+    print("-" * 58)
+    print(f"{'Pearson Correlation':<35} {r['correlation']:>10.4f}   {chk(checks['corr'])}  (threshold > 0.60)")
+    print(f"{'Cointegration p-value':<35} {r['coint_pval']:>10.4f}   {chk(checks['coint'])}  (threshold < 0.05)")
+    print(f"{'ADF p-value (spread)':<35} {r['adf_pval']:>10.4f}   {chk(checks['adf'])}  (threshold < 0.05)")
+    hl_str = f"{r['half_life']:.1f} days" if not np.isnan(r["half_life"]) else "N/A"
+    print(f"{'Half-Life of Mean Reversion':<35} {hl_str:>10}   {chk(checks['hl'])}  (5–126 days ideal)")
+    print(f"{'Annualised Sharpe (backtest)':<35} {r['sharpe']:>10.4f}   {chk(checks['sharpe'])}  (threshold > 0.50)")
+    print(f"{'OLS Hedge Ratio':<35} {r['hedge_ratio']:>10.4f}")
+    print(f"{'Total Signals Generated':<35} {r['total_trades']:>10}")
+    print(f"{'Score':<35} {score}/5")
+    print("-" * 58)
+    print(f"\n  VERDICT: {verdict}")
+    print(f"\n{SEP}\n")
 
-# — Rolling Z-Score + signals
-ax3 = fig.add_subplot(gs_layout[2])
-ax3.plot(zscore.index, zscore, color="teal", linewidth=0.8, label="Z-Score")
-ax3.axhline( Z_ENTRY, color="red",    linestyle="--", linewidth=1, label=f"Entry ±{Z_ENTRY}")
-ax3.axhline(-Z_ENTRY, color="red",    linestyle="--", linewidth=1)
-ax3.axhline( Z_EXIT,  color="orange", linestyle=":",  linewidth=1, label=f"Exit ±{Z_EXIT}")
-ax3.axhline(-Z_EXIT,  color="orange", linestyle=":",  linewidth=1)
-ax3.axhline(0, color="black", linewidth=0.5)
 
-long_mask  = signals ==  1
-short_mask = signals == -1
-ax3.fill_between(zscore.index, -Z_ENTRY - 1, Z_ENTRY + 1,
-                 where=long_mask,  alpha=0.12, color="green", label="Long spread")
-ax3.fill_between(zscore.index, -Z_ENTRY - 1, Z_ENTRY + 1,
-                 where=short_mask, alpha=0.12, color="red",   label="Short spread")
-ax3.set_title(f"Rolling Z-Score ({ROLL_WINDOW}-day window)")
-ax3.set_ylim(-Z_ENTRY - 1, Z_ENTRY + 1)
-ax3.legend(loc="upper left", fontsize=8)
+# ── Plots ─────────────────────────────────────────────────────────────────────
+def plot_analysis(r, save_path):
+    t1, t2 = r["ticker1"], r["ticker2"]
+    p1, p2 = r["p1"], r["p2"]
+    spread, zscore, signals = r["spread"], r["zscore"], r["signals"]
+    cum_pnl = r["cum_pnl"]
+    z_entry, z_exit = r["z_entry"], r["z_exit"]
 
-# — Cumulative PnL
-ax4 = fig.add_subplot(gs_layout[3])
-ax4.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1)
-ax4.axhline(0, color="black", linewidth=0.6)
-ax4.fill_between(cum_pnl.index, 0, cum_pnl,
-                 where=(cum_pnl >= 0), alpha=0.2, color="green")
-ax4.fill_between(cum_pnl.index, 0, cum_pnl,
-                 where=(cum_pnl <  0), alpha=0.2, color="red")
-ax4.set_title(f"Cumulative Strategy PnL  (Sharpe: {sharpe:.2f})")
-ax4.set_ylabel("Cumulative Spread PnL ($)")
+    fig = plt.figure(figsize=(16, 14))
+    fig.suptitle(f"Pairs Trading Analysis: {t1} vs {t2}", fontsize=15, fontweight="bold")
+    gs_layout = gridspec.GridSpec(4, 1, figure=fig, hspace=0.45)
 
-plt.savefig("pairs_trading_XOM_GS.png", dpi=150, bbox_inches="tight")
-print("Chart saved → pairs_trading_XOM_GS.png")
-plt.show()
+    # — Price history
+    ax1 = fig.add_subplot(gs_layout[0])
+    ax1b = ax1.twinx()
+    ax1.plot(p1.index, p1, color="steelblue",  label=t1)
+    ax1b.plot(p2.index, p2, color="darkorange", label=t2, alpha=0.8)
+    ax1.set_ylabel(t1, color="steelblue")
+    ax1b.set_ylabel(t2, color="darkorange")
+    ax1.set_title("Normalised Price History")
+    lines1, labels1 = ax1.get_legend_handles_labels()
+    lines2, labels2 = ax1b.get_legend_handles_labels()
+    ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left")
+
+    # — Spread
+    ax2 = fig.add_subplot(gs_layout[1])
+    ax2.plot(spread.index, spread, color="purple", linewidth=0.8)
+    ax2.axhline(spread.mean(), color="black", linestyle="--", linewidth=0.8, label="Mean")
+    ax2.fill_between(spread.index, spread.mean() - spread.std(),
+                     spread.mean() + spread.std(), alpha=0.15, color="purple")
+    ax2.set_title(f"Spread  ({t1} − {r['hedge_ratio']:.3f}×{t2} − {r['intercept']:.2f})")
+    ax2.legend()
+
+    # — Rolling Z-Score + signals
+    ax3 = fig.add_subplot(gs_layout[2])
+    ax3.plot(zscore.index, zscore, color="teal", linewidth=0.8, label="Z-Score")
+    ax3.axhline( z_entry, color="red",    linestyle="--", linewidth=1, label=f"Entry ±{z_entry}")
+    ax3.axhline(-z_entry, color="red",    linestyle="--", linewidth=1)
+    ax3.axhline( z_exit,  color="orange", linestyle=":",  linewidth=1, label=f"Exit ±{z_exit}")
+    ax3.axhline(-z_exit,  color="orange", linestyle=":",  linewidth=1)
+    ax3.axhline(0, color="black", linewidth=0.5)
+
+    long_mask  = signals ==  1
+    short_mask = signals == -1
+    ax3.fill_between(zscore.index, -z_entry - 1, z_entry + 1,
+                     where=long_mask,  alpha=0.12, color="green", label="Long spread")
+    ax3.fill_between(zscore.index, -z_entry - 1, z_entry + 1,
+                     where=short_mask, alpha=0.12, color="red",   label="Short spread")
+    ax3.set_title(f"Rolling Z-Score ({r['roll_window']}-day window)")
+    ax3.set_ylim(-z_entry - 1, z_entry + 1)
+    ax3.legend(loc="upper left", fontsize=8)
+
+    # — Cumulative PnL
+    ax4 = fig.add_subplot(gs_layout[3])
+    ax4.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1)
+    ax4.axhline(0, color="black", linewidth=0.6)
+    ax4.fill_between(cum_pnl.index, 0, cum_pnl,
+                     where=(cum_pnl >= 0), alpha=0.2, color="green")
+    ax4.fill_between(cum_pnl.index, 0, cum_pnl,
+                     where=(cum_pnl <  0), alpha=0.2, color="red")
+    ax4.set_title(f"Cumulative Strategy PnL  (Sharpe: {r['sharpe']:.2f})")
+    ax4.set_ylabel("Cumulative Spread PnL ($)")
+
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    return fig
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
+def main():
+    print("Fetching data from Yahoo Finance...")
+    prices = fetch_prices(TICKER1, TICKER2, START, END)
+    print(f"Data loaded: {len(prices)} trading days ({prices.index[0].date()} → {prices.index[-1].date()})\n")
+
+    results = analyze_pair(prices, TICKER1, TICKER2, Z_ENTRY, Z_EXIT, ROLL_WINDOW)
+    print_report(results)
+
+    save_path = f"pairs_trading_{TICKER1}_{TICKER2}.png"
+    plot_analysis(results, save_path)
+    print(f"Chart saved → {save_path}")
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
