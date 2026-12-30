@@ -196,6 +196,36 @@ def print_report(r):
     print(f"\n{SEP}\n")
 
 
+def print_comparison(results):
+    """Side-by-side table of every analysed pair."""
+    scored = [(r, *score_pair(r)) for r in results]
+    col = 18
+    width = 30 + col * len(results)
+
+    def mark(ok): return "✅" if ok else "❌"
+
+    def row(label, cells):
+        print(f"{label:<30}" + "".join(f"{c:>{col}}" for c in cells))
+
+    print("=" * width)
+    print("  PAIR COMPARISON")
+    print("=" * width)
+    row("", [f"{r['ticker1']} / {r['ticker2']}" for r in results])
+    print("-" * width)
+    row("Pearson Correlation",   [f"{r['correlation']:.4f} {mark(c['corr'])}"  for r, c, _, _ in scored])
+    row("Cointegration p-value", [f"{r['coint_pval']:.4f} {mark(c['coint'])}"  for r, c, _, _ in scored])
+    row("ADF p-value (spread)",  [f"{r['adf_pval']:.4f} {mark(c['adf'])}"      for r, c, _, _ in scored])
+    row("Half-Life (days)",      [(f"{r['half_life']:.1f}" if not np.isnan(r["half_life"]) else "N/A")
+                                  + f" {mark(c['hl'])}"                        for r, c, _, _ in scored])
+    row("Annualised Sharpe",     [f"{r['sharpe']:.4f} {mark(c['sharpe'])}"     for r, c, _, _ in scored])
+    row("OLS Hedge Ratio",       [f"{r['hedge_ratio']:.4f}"                    for r, *_ in scored])
+    row("Total Signals",         [f"{r['total_trades']}"                       for r, *_ in scored])
+    row("Score",                 [f"{s}/5"                                     for _, _, s, _ in scored])
+    row("Verdict",               ["STRONG" if s >= 4 else "MODERATE" if s == 3 else "WEAK"
+                                  for _, _, s, _ in scored])
+    print("=" * width + "\n")
+
+
 # ── Plots ─────────────────────────────────────────────────────────────────────
 def plot_analysis(r, save_path):
     t1, t2 = r["ticker1"], r["ticker2"]
@@ -263,6 +293,60 @@ def plot_analysis(r, save_path):
     return fig
 
 
+def plot_comparison(results, save_path):
+    """One column per pair: rebased prices, standardised spread, cumulative PnL.
+
+    The spread row shares its y-axis so a stationary spread and a drifting one
+    can be compared directly.
+    """
+    n = len(results)
+    fig, axes = plt.subplots(3, n, figsize=(7 * n, 11), squeeze=False)
+    fig.suptitle("Cointegrated vs Non-Cointegrated Pairs", fontsize=15, fontweight="bold")
+
+    for j, r in enumerate(results):
+        t1, t2 = r["ticker1"], r["ticker2"]
+        _, score, _ = score_pair(r)
+
+        # — Prices rebased to 100: both pairs can look like they "move together"
+        ax = axes[0, j]
+        ax.plot(r["p1"].index, 100 * r["p1"] / r["p1"].iloc[0], color="steelblue",  label=t1)
+        ax.plot(r["p2"].index, 100 * r["p2"] / r["p2"].iloc[0], color="darkorange", label=t2, alpha=0.8)
+        ax.set_title(f"{t1} / {t2}   (score {score}/5)\n"
+                     f"Prices rebased to 100  ·  correlation {r['correlation']:.2f}")
+        ax.legend(loc="upper left")
+
+        # — Spread in standard deviations: only the cointegrated one keeps returning to 0
+        ax = axes[1, j]
+        spread = r["spread"]
+        std_spread = (spread - spread.mean()) / spread.std()
+        ax.plot(std_spread.index, std_spread, color="purple", linewidth=0.8)
+        ax.axhline(0, color="black", linewidth=0.6)
+        ax.axhline( r["z_entry"], color="red", linestyle="--", linewidth=0.8)
+        ax.axhline(-r["z_entry"], color="red", linestyle="--", linewidth=0.8)
+        ax.set_title(f"Standardised spread  ·  coint p = {r['coint_pval']:.4f}"
+                     f"  ·  half-life {r['half_life']:.0f} d")
+        ax.set_ylabel("Std devs from mean")
+
+        # — Cumulative PnL of the z-score strategy
+        ax = axes[2, j]
+        cum_pnl = r["cum_pnl"]
+        ax.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1)
+        ax.axhline(0, color="black", linewidth=0.6)
+        ax.fill_between(cum_pnl.index, 0, cum_pnl, where=(cum_pnl >= 0), alpha=0.2, color="green")
+        ax.fill_between(cum_pnl.index, 0, cum_pnl, where=(cum_pnl <  0), alpha=0.2, color="red")
+        ax.set_title(f"Cumulative strategy PnL  ·  Sharpe {r['sharpe']:.2f}")
+        ax.set_ylabel("Cumulative Spread PnL ($)")
+
+    # Same scale on every spread panel so the difference is visible at a glance
+    lim = max(abs(a) for ax in axes[1] for a in ax.get_ylim())
+    for ax in axes[1]:
+        ax.set_ylim(-lim, lim)
+
+    fig.tight_layout()
+    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    return fig
+
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
@@ -288,6 +372,7 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    all_results = []
 
     for ticker1, ticker2 in args.pair:
         print(f"Fetching {ticker1} and {ticker2} from Yahoo Finance...")
@@ -300,6 +385,13 @@ def main(argv=None):
         save_path = f"pairs_trading_{ticker1}_{ticker2}.png"
         plot_analysis(results, save_path)
         print(f"Chart saved → {save_path}\n")
+        all_results.append(results)
+
+    if len(all_results) > 1:
+        print_comparison(all_results)
+        save_path = "pairs_trading_comparison.png"
+        plot_comparison(all_results, save_path)
+        print(f"Comparison chart saved → {save_path}")
 
     if not args.no_show:
         plt.show()
