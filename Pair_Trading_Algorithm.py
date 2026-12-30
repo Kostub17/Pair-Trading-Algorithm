@@ -1,8 +1,13 @@
 """
-Pairs Trading Analysis: XOM vs GS
+Pairs Trading Analysis
 Metrics: Correlation, Cointegration (Engle-Granger), ADF on Spread,
          OLS Hedge Ratio, Rolling Z-Score, Signal Generation, Backtest PnL
+
+By default compares a non-cointegrated pair (XOM vs GS) against a
+cointegrated one (V vs MA). Run with --help for options.
 """
+
+import argparse
 
 import numpy as np
 import pandas as pd
@@ -15,9 +20,11 @@ from statsmodels.regression.linear_model import OLS
 from statsmodels.tools import add_constant
 
 
-# ── Parameters ────────────────────────────────────────────────────────────────
-TICKER1 = "XOM"
-TICKER2 = "GS"
+# ── Default Parameters ────────────────────────────────────────────────────────
+DEFAULT_PAIRS = [
+    ("XOM", "GS"),   # energy vs banking: correlated, but not cointegrated
+    ("V",   "MA"),   # two card networks: same business model, cointegrated
+]
 START = "2018-01-01"
 END = "2026-01-01"
 Z_ENTRY = 2.0
@@ -257,18 +264,45 @@ def plot_analysis(r, save_path):
 
 
 # ── Main ──────────────────────────────────────────────────────────────────────
-def main():
-    print("Fetching data from Yahoo Finance...")
-    prices = fetch_prices(TICKER1, TICKER2, START, END)
-    print(f"Data loaded: {len(prices)} trading days ({prices.index[0].date()} → {prices.index[-1].date()})\n")
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Test stock pairs for cointegration and backtest a z-score mean-reversion strategy.",
+    )
+    parser.add_argument("--pair", nargs=2, action="append", metavar=("TICKER1", "TICKER2"),
+                        help="pair to analyse; repeat for several pairs "
+                             "(default: XOM GS and V MA)")
+    parser.add_argument("--start", default=START, help=f"start date, YYYY-MM-DD (default: {START})")
+    parser.add_argument("--end", default=END, help=f"end date, YYYY-MM-DD (default: {END})")
+    parser.add_argument("--z-entry", type=float, default=Z_ENTRY,
+                        help=f"|z| above which a position is opened (default: {Z_ENTRY})")
+    parser.add_argument("--z-exit", type=float, default=Z_EXIT,
+                        help=f"|z| below which a position is closed (default: {Z_EXIT})")
+    parser.add_argument("--window", type=int, default=ROLL_WINDOW,
+                        help=f"rolling window in trading days for the z-score (default: {ROLL_WINDOW})")
+    parser.add_argument("--no-show", action="store_true",
+                        help="save charts without opening a window")
+    args = parser.parse_args(argv)
+    args.pair = [(a.upper(), b.upper()) for a, b in args.pair] if args.pair else DEFAULT_PAIRS
+    return args
 
-    results = analyze_pair(prices, TICKER1, TICKER2, Z_ENTRY, Z_EXIT, ROLL_WINDOW)
-    print_report(results)
 
-    save_path = f"pairs_trading_{TICKER1}_{TICKER2}.png"
-    plot_analysis(results, save_path)
-    print(f"Chart saved → {save_path}")
-    plt.show()
+def main(argv=None):
+    args = parse_args(argv)
+
+    for ticker1, ticker2 in args.pair:
+        print(f"Fetching {ticker1} and {ticker2} from Yahoo Finance...")
+        prices = fetch_prices(ticker1, ticker2, args.start, args.end)
+        print(f"Data loaded: {len(prices)} trading days ({prices.index[0].date()} → {prices.index[-1].date()})\n")
+
+        results = analyze_pair(prices, ticker1, ticker2, args.z_entry, args.z_exit, args.window)
+        print_report(results)
+
+        save_path = f"pairs_trading_{ticker1}_{ticker2}.png"
+        plot_analysis(results, save_path)
+        print(f"Chart saved → {save_path}\n")
+
+    if not args.no_show:
+        plt.show()
 
 
 if __name__ == "__main__":
