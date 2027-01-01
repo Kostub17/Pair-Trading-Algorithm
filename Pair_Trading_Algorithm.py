@@ -8,6 +8,8 @@ cointegrated one (V vs MA). Run with --help for options.
 """
 
 import argparse
+import inspect
+import sys
 
 import numpy as np
 import pandas as pd
@@ -30,6 +32,11 @@ END = "2026-01-01"
 Z_ENTRY = 2.0
 Z_EXIT = 0.5
 ROLL_WINDOW = 60   # rolling window (trading days) for z-score
+
+# statsmodels >= 0.15 warns unless adfuller's return type is chosen explicitly;
+# older versions don't accept the argument at all.
+_ADF_KWARGS = ({"result_object": False}
+               if "result_object" in inspect.signature(adfuller).parameters else {})
 
 
 # ── 1. Fetch Data ─────────────────────────────────────────────────────────────
@@ -100,15 +107,16 @@ def generate_signals(zscore, z_entry, z_exit):
 # ── 7. Simple PnL Backtest ────────────────────────────────────────────────────
 def backtest(spread, signals):
     """Trade yesterday's signal against today's spread change."""
-    spread_ret   = spread.diff()
-    strat_ret    = signals.shift(1) * spread_ret
-    cum_pnl      = strat_ret.cumsum()
-    total_trades = (signals.diff().abs() > 0).sum()
+    spread_ret = spread.diff()
+    strat_ret  = signals.shift(1) * spread_ret
+    cum_pnl    = strat_ret.cumsum()
+    # A trade is one round trip: count each move from flat into a position
+    num_trades = int(((signals != 0) & (signals.shift(1, fill_value=0) == 0)).sum())
     sharpe = (strat_ret.mean() / strat_ret.std()) * np.sqrt(252) if strat_ret.std() != 0 else 0
     return {
         "strat_ret": strat_ret,
         "cum_pnl": cum_pnl,
-        "total_trades": total_trades,
+        "num_trades": num_trades,
         "sharpe": sharpe,
     }
 
@@ -122,8 +130,10 @@ def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window):
     hedge_ratio, intercept = hedge_ratio_ols(p1, p2)
     spread = compute_spread(p1, p2, hedge_ratio, intercept)
 
-    # ADF test on spread (stationarity)
-    adf_stat, adf_pval, _, _, adf_crit, _ = adfuller(spread, autolag="AIC")
+    # ADF test on spread (stationarity). Note: because the spread comes from an
+    # estimated regression, standard ADF critical values are somewhat too lenient;
+    # the Engle-Granger test below applies the correct ones.
+    adf_pval = adfuller(spread, autolag="AIC", **_ADF_KWARGS)[1]
 
     # Cointegration test (Engle-Granger)
     coint_stat, coint_pval, coint_crit = coint(p1, p2)
@@ -189,7 +199,7 @@ def print_report(r):
     print(f"{'Half-Life of Mean Reversion':<35} {hl_str:>10}   {chk(checks['hl'])}  (5–126 days ideal)")
     print(f"{'Annualised Sharpe (backtest)':<35} {r['sharpe']:>10.4f}   {chk(checks['sharpe'])}  (threshold > 0.50)")
     print(f"{'OLS Hedge Ratio':<35} {r['hedge_ratio']:>10.4f}")
-    print(f"{'Total Signals Generated':<35} {r['total_trades']:>10}")
+    print(f"{'Round-Trip Trades':<35} {r['num_trades']:>10}")
     print(f"{'Score':<35} {score}/5")
     print("-" * 58)
     print(f"\n  VERDICT: {verdict}")
@@ -202,7 +212,8 @@ def print_comparison(results):
     col = 18
     width = 30 + col * len(results)
 
-    def mark(ok): return "✅" if ok else "❌"
+    # Single-width marks keep the columns aligned (emoji render double-width)
+    def mark(ok): return "✓" if ok else "✗"
 
     def row(label, cells):
         print(f"{label:<30}" + "".join(f"{c:>{col}}" for c in cells))
@@ -219,7 +230,7 @@ def print_comparison(results):
                                   + f" {mark(c['hl'])}"                        for r, c, _, _ in scored])
     row("Annualised Sharpe",     [f"{r['sharpe']:.4f} {mark(c['sharpe'])}"     for r, c, _, _ in scored])
     row("OLS Hedge Ratio",       [f"{r['hedge_ratio']:.4f}"                    for r, *_ in scored])
-    row("Total Signals",         [f"{r['total_trades']}"                       for r, *_ in scored])
+    row("Round-Trip Trades",     [f"{r['num_trades']}"                         for r, *_ in scored])
     row("Score",                 [f"{s}/5"                                     for _, _, s, _ in scored])
     row("Verdict",               ["STRONG" if s >= 4 else "MODERATE" if s == 3 else "WEAK"
                                   for _, _, s, _ in scored])
@@ -245,7 +256,7 @@ def plot_analysis(r, save_path):
     ax1b.plot(p2.index, p2, color="darkorange", label=t2, alpha=0.8)
     ax1.set_ylabel(t1, color="steelblue")
     ax1b.set_ylabel(t2, color="darkorange")
-    ax1.set_title("Normalised Price History")
+    ax1.set_title(f"Price History  ({t1} left axis, {t2} right axis)")
     lines1, labels1 = ax1.get_legend_handles_labels()
     lines2, labels2 = ax1b.get_legend_handles_labels()
     ax1.legend(lines1 + lines2, labels1 + labels2, loc="upper left")
@@ -323,8 +334,9 @@ def plot_comparison(results, save_path):
         ax.axhline(0, color="black", linewidth=0.6)
         ax.axhline( r["z_entry"], color="red", linestyle="--", linewidth=0.8)
         ax.axhline(-r["z_entry"], color="red", linestyle="--", linewidth=0.8)
+        hl_str = f"{r['half_life']:.0f} d" if not np.isnan(r["half_life"]) else "N/A"
         ax.set_title(f"Standardised spread  ·  coint p = {r['coint_pval']:.4f}"
-                     f"  ·  half-life {r['half_life']:.0f} d")
+                     f"  ·  half-life {hl_str}")
         ax.set_ylabel("Std devs from mean")
 
         # — Cumulative PnL of the z-score strategy
@@ -371,6 +383,11 @@ def parse_args(argv=None):
 
 
 def main(argv=None):
+    # The report uses Unicode symbols; Windows consoles and redirected output
+    # otherwise default to a legacy code page that can't encode them.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
     args = parse_args(argv)
     all_results = []
 
