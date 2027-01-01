@@ -32,6 +32,7 @@ END = "2026-01-01"
 Z_ENTRY = 2.0
 Z_EXIT = 0.5
 ROLL_WINDOW = 60   # rolling window (trading days) for z-score
+COST_BPS = 5.0     # cost per trade, in basis points of the dollar value traded
 
 # statsmodels >= 0.15 warns unless adfuller's return type is chosen explicitly;
 # older versions don't accept the argument at all.
@@ -105,24 +106,44 @@ def generate_signals(zscore, z_entry, z_exit):
 
 
 # ── 7. Simple PnL Backtest ────────────────────────────────────────────────────
-def backtest(spread, signals):
-    """Trade yesterday's signal against today's spread change."""
+def annualised_sharpe(daily_pnl):
+    std = daily_pnl.std()
+    return (daily_pnl.mean() / std) * np.sqrt(252) if std != 0 else 0.0
+
+
+def backtest(spread, signals, notional=None, cost_bps=0.0):
+    """Trade yesterday's signal against today's spread change.
+
+    One unit of spread = 1 share of ticker1 against hedge_ratio shares of
+    ticker2. If `notional` (the dollar value of both legs of one unit) is
+    given, every change in position pays cost_bps on the value traded,
+    covering commission, bid-ask spread and slippage.
+    """
     spread_ret = spread.diff()
-    strat_ret  = signals.shift(1) * spread_ret
-    cum_pnl    = strat_ret.cumsum()
+    gross_ret  = signals.shift(1) * spread_ret
+
+    if notional is not None and cost_bps:
+        turnover = signals.diff().abs().fillna(signals.abs())   # units of spread traded
+        costs    = turnover * notional * cost_bps / 10_000
+    else:
+        costs = pd.Series(0.0, index=spread.index)
+
+    strat_ret = gross_ret - costs
     # A trade is one round trip: count each move from flat into a position
     num_trades = int(((signals != 0) & (signals.shift(1, fill_value=0) == 0)).sum())
-    sharpe = (strat_ret.mean() / strat_ret.std()) * np.sqrt(252) if strat_ret.std() != 0 else 0
     return {
         "strat_ret": strat_ret,
-        "cum_pnl": cum_pnl,
+        "cum_pnl": strat_ret.cumsum(),
+        "cum_pnl_gross": gross_ret.cumsum(),
+        "total_costs": costs.sum(),
         "num_trades": num_trades,
-        "sharpe": sharpe,
+        "sharpe": annualised_sharpe(strat_ret),
+        "sharpe_gross": annualised_sharpe(gross_ret),
     }
 
 
 # ── Full Analysis ─────────────────────────────────────────────────────────────
-def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window):
+def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window, cost_bps=0.0):
     """Run every statistical test and the backtest; return results as a dict."""
     p1, p2 = prices[ticker1], prices[ticker2]
 
@@ -141,7 +162,8 @@ def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window):
     hl      = half_life(spread)
     zscore  = rolling_zscore(spread, roll_window)
     signals = generate_signals(zscore, z_entry, z_exit)
-    bt      = backtest(spread, signals)
+    bt      = backtest(spread, signals,
+                       notional=p1 + abs(hedge_ratio) * p2, cost_bps=cost_bps)
 
     return {
         "ticker1": ticker1, "ticker2": ticker2,
@@ -155,6 +177,7 @@ def analyze_pair(prices, ticker1, ticker2, z_entry, z_exit, roll_window):
         "zscore": zscore,
         "signals": signals,
         "z_entry": z_entry, "z_exit": z_exit, "roll_window": roll_window,
+        "cost_bps": cost_bps,
         **bt,
     }
 
@@ -197,7 +220,9 @@ def print_report(r):
     print(f"{'ADF p-value (spread)':<35} {r['adf_pval']:>10.4f}   {chk(checks['adf'])}  (threshold < 0.05)")
     hl_str = f"{r['half_life']:.1f} days" if not np.isnan(r["half_life"]) else "N/A"
     print(f"{'Half-Life of Mean Reversion':<35} {hl_str:>10}   {chk(checks['hl'])}  (5–126 days ideal)")
-    print(f"{'Annualised Sharpe (backtest)':<35} {r['sharpe']:>10.4f}   {chk(checks['sharpe'])}  (threshold > 0.50)")
+    print(f"{'Annualised Sharpe (net of costs)':<35} {r['sharpe']:>10.4f}   {chk(checks['sharpe'])}  (threshold > 0.50)")
+    print(f"{'Annualised Sharpe (before costs)':<35} {r['sharpe_gross']:>10.4f}")
+    print(f"{'Transaction Costs (' + format(r['cost_bps'], 'g') + ' bps)':<35} {r['total_costs']:>10.2f}")
     print(f"{'OLS Hedge Ratio':<35} {r['hedge_ratio']:>10.4f}")
     print(f"{'Round-Trip Trades':<35} {r['num_trades']:>10}")
     print(f"{'Score':<35} {score}/5")
@@ -228,7 +253,9 @@ def print_comparison(results):
     row("ADF p-value (spread)",  [f"{r['adf_pval']:.4f} {mark(c['adf'])}"      for r, c, _, _ in scored])
     row("Half-Life (days)",      [(f"{r['half_life']:.1f}" if not np.isnan(r["half_life"]) else "N/A")
                                   + f" {mark(c['hl'])}"                        for r, c, _, _ in scored])
-    row("Annualised Sharpe",     [f"{r['sharpe']:.4f} {mark(c['sharpe'])}"     for r, c, _, _ in scored])
+    row("Sharpe (net of costs)", [f"{r['sharpe']:.4f} {mark(c['sharpe'])}"     for r, c, _, _ in scored])
+    row("Sharpe (before costs)", [f"{r['sharpe_gross']:.4f}"                   for r, *_ in scored])
+    row("Transaction Costs ($)", [f"{r['total_costs']:.2f}"                    for r, *_ in scored])
     row("OLS Hedge Ratio",       [f"{r['hedge_ratio']:.4f}"                    for r, *_ in scored])
     row("Round-Trip Trades",     [f"{r['num_trades']}"                         for r, *_ in scored])
     row("Score",                 [f"{s}/5"                                     for _, _, s, _ in scored])
@@ -291,14 +318,19 @@ def plot_analysis(r, save_path):
 
     # — Cumulative PnL
     ax4 = fig.add_subplot(gs_layout[3])
-    ax4.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1)
+    ax4.plot(cum_pnl.index, r["cum_pnl_gross"], color="gray", linestyle="--",
+             linewidth=0.8, label="Before costs")
+    ax4.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1,
+             label=f"After costs ({r['cost_bps']:g} bps)")
     ax4.axhline(0, color="black", linewidth=0.6)
     ax4.fill_between(cum_pnl.index, 0, cum_pnl,
                      where=(cum_pnl >= 0), alpha=0.2, color="green")
     ax4.fill_between(cum_pnl.index, 0, cum_pnl,
                      where=(cum_pnl <  0), alpha=0.2, color="red")
-    ax4.set_title(f"Cumulative Strategy PnL  (Sharpe: {r['sharpe']:.2f})")
+    ax4.set_title(f"Cumulative Strategy PnL  (Sharpe: {r['sharpe']:.2f} net, "
+                  f"{r['sharpe_gross']:.2f} before costs)")
     ax4.set_ylabel("Cumulative Spread PnL ($)")
+    ax4.legend(loc="upper left", fontsize=8)
 
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     return fig
@@ -342,12 +374,16 @@ def plot_comparison(results, save_path):
         # — Cumulative PnL of the z-score strategy
         ax = axes[2, j]
         cum_pnl = r["cum_pnl"]
-        ax.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1)
+        ax.plot(cum_pnl.index, r["cum_pnl_gross"], color="gray", linestyle="--",
+                linewidth=0.8, label="Before costs")
+        ax.plot(cum_pnl.index, cum_pnl, color="darkgreen", linewidth=1,
+                label=f"After costs ({r['cost_bps']:g} bps)")
         ax.axhline(0, color="black", linewidth=0.6)
         ax.fill_between(cum_pnl.index, 0, cum_pnl, where=(cum_pnl >= 0), alpha=0.2, color="green")
         ax.fill_between(cum_pnl.index, 0, cum_pnl, where=(cum_pnl <  0), alpha=0.2, color="red")
-        ax.set_title(f"Cumulative strategy PnL  ·  Sharpe {r['sharpe']:.2f}")
+        ax.set_title(f"Cumulative strategy PnL  ·  Sharpe {r['sharpe']:.2f} net of costs")
         ax.set_ylabel("Cumulative Spread PnL ($)")
+        ax.legend(loc="upper left", fontsize=8)
 
     # Same scale on every spread panel so the difference is visible at a glance
     lim = max(abs(a) for ax in axes[1] for a in ax.get_ylim())
@@ -375,6 +411,9 @@ def parse_args(argv=None):
                         help=f"|z| below which a position is closed (default: {Z_EXIT})")
     parser.add_argument("--window", type=int, default=ROLL_WINDOW,
                         help=f"rolling window in trading days for the z-score (default: {ROLL_WINDOW})")
+    parser.add_argument("--cost-bps", type=float, default=COST_BPS,
+                        help=f"transaction cost per trade in basis points of the value traded; "
+                             f"0 disables costs (default: {COST_BPS:g})")
     parser.add_argument("--no-show", action="store_true",
                         help="save charts without opening a window")
     args = parser.parse_args(argv)
@@ -396,7 +435,8 @@ def main(argv=None):
         prices = fetch_prices(ticker1, ticker2, args.start, args.end)
         print(f"Data loaded: {len(prices)} trading days ({prices.index[0].date()} → {prices.index[-1].date()})\n")
 
-        results = analyze_pair(prices, ticker1, ticker2, args.z_entry, args.z_exit, args.window)
+        results = analyze_pair(prices, ticker1, ticker2, args.z_entry, args.z_exit, args.window,
+                               cost_bps=args.cost_bps)
         print_report(results)
 
         save_path = f"pairs_trading_{ticker1}_{ticker2}.png"
