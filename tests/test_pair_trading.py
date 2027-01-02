@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import Pair_Trading_Algorithm as pt
+import pairs_trading as pt
 
 
 # ── Synthetic data ────────────────────────────────────────────────────────────

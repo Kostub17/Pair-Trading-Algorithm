@@ -80,7 +80,7 @@ git clone https://github.com/Kostub17/Pair-Trading-Algorithm.git
 cd Pair-Trading-Algorithm
 pip install -r requirements.txt
 
-python Pair_Trading_Algorithm.py
+python pairs_trading.py
 ```
 
 This prints a report for each pair plus the comparison table, and saves the charts as PNG files in the current folder.
@@ -89,18 +89,18 @@ This prints a report for each pair plus the comparison table, and saves the char
 
 ```bash
 # Analyse any pair (repeat --pair to compare several)
-python Pair_Trading_Algorithm.py --pair KO PEP
-python Pair_Trading_Algorithm.py --pair XOM GS --pair V MA --pair KO PEP
+python pairs_trading.py --pair KO PEP
+python pairs_trading.py --pair XOM GS --pair V MA --pair KO PEP
 
 # Change the period, thresholds, costs or walk-forward windows
-python Pair_Trading_Algorithm.py --start 2015-01-01 --z-entry 1.5 --cost-bps 10
-python Pair_Trading_Algorithm.py --train-days 252 --test-days 63
+python pairs_trading.py --start 2015-01-01 --z-entry 1.5 --cost-bps 10
+python pairs_trading.py --train-days 252 --test-days 63
 
 # Save charts without opening a window
-python Pair_Trading_Algorithm.py --no-show
+python pairs_trading.py --no-show
 ```
 
-Run `python Pair_Trading_Algorithm.py --help` for every option.
+Run `python pairs_trading.py --help` for every option.
 
 Try `--pair KO PEP`: Coca-Cola / PepsiCo is a classic textbook pair, but over this period it is **not** cointegrated (p ≈ 0.95).
 
@@ -122,7 +122,7 @@ The test suite uses synthetic price series with known properties, so it runs off
 ## Project structure
 
 ```
-Pair_Trading_Algorithm.py   # analysis, backtests, report, charts, CLI
+pairs_trading.py            # analysis, backtests, report, charts, CLI
 tests/
   test_pair_trading.py      # pytest suite (synthetic data, no network)
 images/                     # charts used in this README
