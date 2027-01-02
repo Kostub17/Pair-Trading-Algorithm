@@ -123,7 +123,9 @@ def backtest(spread, signals, notional=None, cost_bps=0.0):
     covering commission, bid-ask spread and slippage.
     """
     spread_ret = spread.diff()
-    gross_ret  = signals.shift(1) * spread_ret
+    # Day 0 has no prior position, so no PnL; fill it with 0 rather than NaN
+    # so a cost paid on day 0 isn't lost when it is subtracted below.
+    gross_ret  = (signals.shift(1) * spread_ret).fillna(0.0)
 
     if notional is not None and cost_bps:
         turnover = signals.diff().abs().fillna(signals.abs())   # units of spread traded
@@ -179,8 +181,8 @@ def walk_forward(p1, p2, train_days, test_days, z_entry, z_exit, roll_window, co
         bt = backtest(spread.loc[test], signals,
                       notional=(seg1 + abs(hr) * seg2).loc[test], cost_bps=cost_bps)
 
-        net.append(bt["strat_ret"].fillna(0))
-        gross.append(bt["gross_ret"].fillna(0))
+        net.append(bt["strat_ret"])
+        gross.append(bt["gross_ret"])
         windows.append({
             "start": test[0], "end": test[-1],
             "hedge_ratio": hr, "coint_pval": coint_p,
